@@ -1,0 +1,83 @@
+{
+  "entities": {
+    "MonitorRule": {
+      "title": "Monitor Rule",
+      "description": "A rule defining which groups and senders to monitor",
+      "type": "object",
+      "properties": {
+        "groupName": {
+          "type": "string",
+          "description": "The exact name of the WeChat group"
+        },
+        "senders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "List of allowed sender names"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "paused"],
+          "description": "Whether the rule is currently active"
+        },
+        "matches": {
+          "type": "number",
+          "description": "Number of times this rule has matched a lead"
+        },
+        "createdAt": {
+          "type": "timestamp",
+          "description": "When the rule was created"
+        }
+      },
+      "required": ["groupName", "senders", "status"]
+    },
+    "SystemLog": {
+      "title": "System Log",
+      "description": "A log entry from the WLI Engine",
+      "type": "object",
+      "properties": {
+        "timestamp": {
+          "type": "string",
+          "description": "ISO timestamp of the log"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["info", "success", "warning", "error"],
+          "description": "The severity level of the log"
+        },
+        "message": {
+          "type": "string",
+          "description": "The main log message"
+        },
+        "details": {
+          "type": "string",
+          "description": "Additional details or stack trace"
+        },
+        "group": {
+          "type": "string",
+          "description": "The group associated with the log, if any"
+        },
+        "sender": {
+          "type": "string",
+          "description": "The sender associated with the log, if any"
+        }
+      },
+      "required": ["timestamp", "type", "message"]
+    }
+  },
+  "firestore": {
+    "/rules/{ruleId}": {
+      "schema": {
+        "$ref": "#/entities/MonitorRule"
+      },
+      "description": "Stores all monitoring rules"
+    },
+    "/logs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/SystemLog"
+      },
+      "description": "Stores system and engine logs"
+    }
+  }
+}

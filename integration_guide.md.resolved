@@ -1,0 +1,456 @@
+# WLI Engine Dashboard — 接入指导手册
+
+---
+
+## 一、AI 模型接入：将 `test_priority_fallback` 接入 WLI 引擎后端
+
+### 背景说明
+
+`test_priority_fallback.py` 是位于 `d:\cursor\sproj\` 的 **Python 调度层**，封装了三级容灾机制：
+- **Tier 1**：model_caller 本地节点分批并发竞速（最高优先级）
+- **Tier 2**：云端降级节点（Gemini 3.1 Pro High 等）
+- **Tier 3**：本地 Gemma 4B 兜底串行
+
+WLI Engine 的 Python 后端（负责 wxauto 监听 + AI 判断 + 自动回复）就应当通过这个模块来完成 AI 调用。
+
+---
+
+### 方案 A：同步调用（适合 wxauto 主线程、定时任务）
+
+```python
+# wli_engine/ai_analyzer.py
+
+import sys
+import os
+
+# 关键：将 sproj 根目录加入路径，才能 import test_priority_fallback
+sys.path.insert(0, r"d:\cursor\sproj")
+
+from test_priority_fallback import call_with_priority_fallback
+
+
+def analyze_message(message_text: str, group_name: str, sender: str) -> dict:
+    """
+    用 AI 分析一条微信群消息，判断是否为有效软件开发线索。
+    
+    参数:
+        message_text: 消息正文
+        group_name:   来源群名
+        sender:       发送者昵称
+    
+    返回:
+        {
+          "is_lead": bool,         # 是否为有效线索
+          "domain": str,           # 识别出的领域（如：医疗小程序）
+          "ai_summary": str,       # AI 摘要
+          "raw_response": str      # AI 原始回复
+        }
+    """
+    prompt = f"""分析这段话是否包含软件开发需求。
+
+发信人：{sender}
+来源群：{group_name}
+内容：{message_text}
+
+请严格按如下 JSON 结构返回，不要输出其他内容：
+{{
+  "is_lead": true/false,
+  "domain": "领域描述，如：医疗小程序、电商平台、企业OA",
+  "summary": "需求摘要（50字以内）"
+}}"""
+
+    result = call_with_priority_fallback(prompt)
+
+    if result is None or "调用失败" in str(result):
+        return {"is_lead": False, "domain": "", "ai_summary": "", "raw_response": ""}
+
+    # 尝试解析 JSON（大模型有时会输出 markdown 代码块包裹）
+    import json, re
+    try:
+        json_str = re.search(r'\{.*\}', result, re.DOTALL).group()
+        data = json.loads(json_str)
+        return {
+            "is_lead": data.get("is_lead", False),
+            "domain": data.get("domain", ""),
+            "ai_summary": data.get("summary", ""),
+            "raw_response": result
+        }
+    except Exception:
+        # JSON 解析失败时，朴素判断
+        is_lead = any(kw in result for kw in ["需求", "小程序", "开发", "系统", "APP", "平台"])
+        return {"is_lead": is_lead, "domain": "", "ai_summary": result[:100], "raw_response": result}
+```
+
+**在主循环中调用：**
+
+```python
+# wli_engine/main.py
+
+from ai_analyzer import analyze_message
+
+def on_new_message(group_name: str, sender: str, content: str):
+    """wxauto 消息回调"""
+    
+    # Step 1: AI 分析
+    analysis = analyze_message(content, group_name, sender)
+    
+    if not analysis["is_lead"]:
+        log_info(f"[忽略] 非线索消息 | 群:{group_name} | 发信人:{sender}")
+        return
+
+    # Step 2: 生成话术
+    reply = build_reply(sender=sender, domain=analysis["domain"], summary=analysis["ai_summary"])
+    
+    # Step 3: 模拟延迟 + 发送
+    import time, random
+    delay = random.uniform(3.0, 8.0)   # 从 SystemSettings 读取
+    time.sleep(delay)
+    wxauto_send(group_name, reply)
+    
+    # Step 4: 写入 Firebase 日志
+    push_log_to_firebase(group_name, sender, content, analysis, reply)
+```
+
+---
+
+### 方案 B：异步调用（适合 FastAPI 路由、异步 Worker）
+
+```python
+# wli_engine/async_ai_analyzer.py
+
+import sys
+sys.path.insert(0, r"d:\cursor\sproj")
+
+from test_priority_fallback import async_main_pipeline
+import json, re
+
+async def analyze_message_async(message_text: str, group_name: str, sender: str) -> dict:
+    prompt = f"""分析这段话是否包含软件开发需求。
+发信人：{sender} | 来源群：{group_name}
+内容：{message_text}
+
+返回严格 JSON：{{"is_lead": true/false, "domain": "领域", "summary": "摘要"}}"""
+
+    result = await async_main_pipeline(prompt)
+
+    if not result or "调用失败" in result:
+        return {"is_lead": False, "domain": "", "ai_summary": ""}
+
+    try:
+        json_str = re.search(r'\{.*\}', result, re.DOTALL).group()
+        data = json.loads(json_str)
+        return {"is_lead": data.get("is_lead", False), "domain": data.get("domain", ""), "ai_summary": data.get("summary", "")}
+    except Exception:
+        return {"is_lead": False, "domain": "", "ai_summary": result[:100]}
+```
+
+---
+
+### 方案 C：通过 HTTP 接口与前端 Dashboard 打通（推荐生产方案）
+
+WLI Engine Python 后端暴露一个轻量 Flask / FastAPI 接口，前端 Dashboard 通过 REST 调用。
+
+```python
+# wli_engine/api_server.py  (Flask 版)
+
+from flask import Flask, request, jsonify
+import sys
+sys.path.insert(0, r"d:\cursor\sproj")
+from test_priority_fallback import call_with_priority_fallback
+
+app = Flask(__name__)
+
+@app.route("/api/ai/analyze", methods=["POST"])
+def analyze():
+    """供前端 Dashboard 调用的 AI 分析接口"""
+    body = request.json
+    prompt = body.get("prompt", "")
+    
+    if not prompt:
+        return jsonify({"error": "prompt 不能为空"}), 400
+    
+    result = call_with_priority_fallback(prompt)
+    
+    if result is None or "调用失败" in str(result):
+        return jsonify({"status": "error", "response": None}), 503
+    
+    return jsonify({"status": "success", "response": result})
+
+if __name__ == "__main__":
+    app.run(port=5050)
+```
+
+**前端 Dashboard 调用示例（在 `AISettings.tsx` 中测试）：**
+
+```typescript
+// src/api/aiService.ts
+
+export async function testAiPrompt(prompt: string): Promise<string> {
+  const res = await fetch("http://localhost:5050/api/ai/analyze", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt }),
+  });
+  const data = await res.json();
+  if (data.status === "success") return data.response;
+  throw new Error("AI 引擎调用失败");
+}
+```
+
+---
+
+## 二、Firebase 接入：让 Dashboard 实现实时数据同步
+
+### 第 1 步：创建 Firebase 项目并获取配置凭据
+
+1. 访问 [https://console.firebase.google.com](https://console.firebase.google.com)
+2. 点击「添加项目」→ 输入项目名（如 `wli-engine`）→ 完成创建
+3. 在左侧菜单「项目概览」→ 点击「</> 网页」图标，注册一个 Web 应用
+4. 复制生成的 `firebaseConfig` 对象，格式如下：
+
+```javascript
+const firebaseConfig = {
+  apiKey: "AIzaSy...",
+  authDomain: "wli-engine.firebaseapp.com",
+  projectId: "wli-engine",
+  storageBucket: "wli-engine.appspot.com",
+  messagingSenderId: "12345678",
+  appId: "1:12345678:web:abcdef"
+};
+```
+
+5. 在左侧菜单「Firestore Database」→「创建数据库」→ 选择「以测试模式启动」
+
+---
+
+### 第 2 步：填入配置凭据
+
+修改 [`src/firebase.ts`](file:///d:/cursor/sproj/wli-engine-dashboard/src/firebase.ts)，将占位符替换为真实凭据：
+
+```typescript
+// src/firebase.ts
+import { initializeApp } from 'firebase/app';
+import { getAuth } from 'firebase/auth';
+import { getFirestore } from 'firebase/firestore';
+
+const firebaseConfig = {
+  apiKey: "AIzaSy...",           // ← 替换
+  authDomain: "wli-engine.firebaseapp.com",  // ← 替换
+  projectId: "wli-engine",      // ← 替换
+  storageBucket: "wli-engine.appspot.com",  // ← 替换
+  messagingSenderId: "12345678", // ← 替换
+  appId: "1:12345678:web:abcdef" // ← 替换
+};
+
+const isConfigured = firebaseConfig.apiKey !== "YOUR_API_KEY";
+export const app = isConfigured ? initializeApp(firebaseConfig) : null;
+export const db = isConfigured ? getFirestore(app!) : null;
+export const auth = isConfigured ? getAuth(app!) : null;
+```
+
+> **安全提示**：将敏感的 `apiKey` 等放入 `.env` 文件，在代码中改用 `import.meta.env.VITE_FIREBASE_API_KEY` 引用，并将 `.env` 加入 `.gitignore`。
+
+---
+
+### 第 3 步：实现监控规则的实时读写（MonitorRules 页面）
+
+根据 `firebase-blueprint.json`，规则存储在 Firestore 的 `/rules/{ruleId}` 集合。
+
+```typescript
+// src/services/rulesService.ts
+
+import { db } from '../firebase';
+import {
+  collection, onSnapshot, addDoc, updateDoc,
+  deleteDoc, doc, serverTimestamp
+} from 'firebase/firestore';
+import type { MonitorRule } from '../types';
+
+// 实时监听规则列表变化（替换 MonitorRules.tsx 中的 mockRules）
+export function subscribeToRules(callback: (rules: MonitorRule[]) => void) {
+  if (!db) { callback([]); return () => {}; }
+  
+  return onSnapshot(collection(db, "rules"), (snapshot) => {
+    const rules = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as MonitorRule));
+    callback(rules);
+  });
+}
+
+// 新增规则
+export async function addRule(rule: Omit<MonitorRule, 'id'>) {
+  if (!db) throw new Error("Firebase 未初始化");
+  return addDoc(collection(db, "rules"), { ...rule, createdAt: serverTimestamp() });
+}
+
+// 更新规则状态（启用/暂停）
+export async function updateRuleStatus(id: string, status: 'active' | 'paused') {
+  if (!db) throw new Error("Firebase 未初始化");
+  return updateDoc(doc(db, "rules", id), { status });
+}
+
+// 删除规则
+export async function deleteRule(id: string) {
+  if (!db) throw new Error("Firebase 未初始化");
+  return deleteDoc(doc(db, "rules", id));
+}
+```
+
+**在 `MonitorRules.tsx` 中接入（将 mockRules 替换为实时数据）：**
+
+```typescript
+// src/pages/MonitorRules.tsx (关键改动部分)
+
+import { useState, useEffect } from 'react';
+import { subscribeToRules } from '../services/rulesService';
+
+export function MonitorRules() {
+  const [rules, setRules] = useState([]);  // 替换原来的 mockRules
+
+  useEffect(() => {
+    // 建立 Firestore 实时监听，组件卸载时自动取消订阅
+    const unsubscribe = subscribeToRules(setRules);
+    return () => unsubscribe();
+  }, []);
+
+  // ... 其余 UI 代码不变
+}
+```
+
+---
+
+### 第 4 步：实现日志实时写入（Python 后端 → Firestore）
+
+Python WLI Engine 在执行关键操作时，将日志上报至 Firestore 的 `/logs/{logId}` 集合，前端 LiveLogs 页面实时订阅。
+
+**Python 后端写日志（需安装 `firebase-admin`）：**
+
+```bash
+pip install firebase-admin
+```
+
+```python
+# wli_engine/firebase_logger.py
+
+import firebase_admin
+from firebase_admin import credentials, firestore
+from datetime import datetime
+
+# 初始化（只需执行一次）
+# 从 Firebase 控制台「项目设置 → 服务账号」下载 serviceAccountKey.json
+if not firebase_admin._apps:
+    cred = credentials.Certificate(r"d:\cursor\sproj\wli-engine-dashboard\serviceAccountKey.json")
+    firebase_admin.initialize_app(cred)
+
+db = firestore.client()
+
+
+def push_log(type_: str, message: str, group: str = "", sender: str = "", details: str = ""):
+    """
+    向 Firestore /logs 集合写入一条日志。
+    前端 LiveLogs 页面会实时收到这条记录并显示在终端日志流中。
+    
+    type_: "info" | "success" | "warning" | "error"
+    """
+    db.collection("logs").add({
+        "timestamp": datetime.utcnow().isoformat(),
+        "type": type_,
+        "message": message,
+        "group": group,
+        "sender": sender,
+        "details": details,
+        "createdAt": firestore.SERVER_TIMESTAMP
+    })
+    
+
+# 使用示例
+# push_log("success", "自动回复已发送", group="外包项目需求对接群", sender="中介-王经理",
+#           details="@中介-王经理 我们具备成熟的医疗小程序交付能力...")
+```
+
+**前端 LiveLogs.tsx 接入实时日志：**
+
+```typescript
+// src/services/logsService.ts
+
+import { db } from '../firebase';
+import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
+
+export function subscribeToLogs(callback: (logs: any[]) => void) {
+  if (!db) { callback([]); return () => {}; }
+  
+  // 按创建时间倒序，最多拉取最新 100 条
+  const q = query(collection(db, "logs"), orderBy("createdAt", "desc"), limit(100));
+  
+  return onSnapshot(q, (snapshot) => {
+    const logs = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+    callback(logs);
+  });
+}
+```
+
+```typescript
+// src/pages/LiveLogs.tsx (关键改动部分)
+
+useEffect(() => {
+  if (isPaused) return;
+  const unsubscribe = subscribeToLogs(setLogs);
+  return () => unsubscribe();
+}, [isPaused]);
+```
+
+---
+
+### 第 5 步：配置 Firestore 安全规则
+
+将 `firestore.rules` 更新为适合生产环境的安全策略（目前为测试模式，所有请求均可读写）：
+
+```
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 规则：只有登录用户（管理员）可读写
+    match /rules/{ruleId} {
+      allow read, write: if request.auth != null;
+    }
+    // 日志：登录用户可读；Python 后端通过服务账号写入（绕过此规则）
+    match /logs/{logId} {
+      allow read: if request.auth != null;
+      allow write: if false;  // 禁止前端直写，由 Python 后端服务账号写入
+    }
+  }
+}
+```
+
+---
+
+## 三、完整数据流整合图
+
+```mermaid
+flowchart LR
+    subgraph Python后端 ["Python WLI Engine (d:/cursor/sproj)"]
+        A[wxauto\n微信监听] --> B[规则匹配]
+        B --> C[test_priority_fallback\nAI 意图识别]
+        C --> D[拟人延迟 + 自动回复]
+        D --> E[firebase_logger\n写入 Firestore]
+    end
+
+    subgraph Firebase ["Firebase Cloud"]
+        F[(Firestore\n/rules)]
+        G[(Firestore\n/logs)]
+    end
+
+    subgraph Dashboard ["React Dashboard (localhost:3000)"]
+        H[MonitorRules\n实时读写规则]
+        I[LiveLogs\n实时日志流]
+        J[Dashboard\n数据统计]
+    end
+
+    E --> G
+    H <-->|onSnapshot| F
+    I <-->|onSnapshot| G
+    J <-->|聚合查询| F & G
+
+    style Python后端 fill:#f0f4ff
+    style Firebase fill:#fff8e1
+    style Dashboard fill:#f0fff4
+```
